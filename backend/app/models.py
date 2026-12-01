@@ -6,6 +6,10 @@ class AnalyzeRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4000)
 
 
+class TurnstileVerifyRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=2048)
+
+
 class DownloadRequest(BaseModel):
     url: str = Field(min_length=1, max_length=4000)
     media_type: Literal["video", "audio"] = "video"

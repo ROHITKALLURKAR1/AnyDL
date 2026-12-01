@@ -1,10 +1,113 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, Check, ChevronDown, Clock3, Download, Folder,
   History, Link2, LoaderCircle, Search, Settings, Trash2, X,
 } from "lucide-react";
 
 const API = "http://127.0.0.1:8000";
+const VERIFICATION_KEY = "anydl-verification-session";
+let turnstileScriptPromise;
+
+function loadTurnstileScript() {
+  if (window.turnstile) return Promise.resolve();
+  if (!turnstileScriptPromise) {
+    turnstileScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.defer = true;
+      script.onload = resolve;
+      script.onerror = () => reject(new Error("Could not load Cloudflare Turnstile."));
+      document.head.appendChild(script);
+    }).catch((error) => {
+      turnstileScriptPromise = null;
+      throw error;
+    });
+  }
+  return turnstileScriptPromise;
+}
+
+function CaptchaGate({config, configError, message, onVerified}) {
+  const widgetRef = useRef(null);
+  const [verificationError, setVerificationError] = useState("");
+  const [verifying, setVerifying] = useState(false);
+
+  useEffect(() => {
+    if (!config?.configured || !config.site_key) return undefined;
+    let active = true;
+    let widgetId;
+
+    loadTurnstileScript().then(() => {
+      if (!active || !widgetRef.current) return;
+      widgetId = window.turnstile.render(widgetRef.current, {
+        sitekey: config.site_key,
+        action: "anydl",
+        callback: async (token) => {
+          setVerifying(true);
+          setVerificationError("");
+          try {
+            const response = await fetch(`${API}/api/captcha/verify`, {
+              method: "POST",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({token}),
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.detail || "CAPTCHA verification failed.");
+            onVerified(data.session_token);
+          } catch (error) {
+            setVerificationError(error.message || "CAPTCHA verification failed. Please try again.");
+            setVerifying(false);
+            if (widgetId) window.turnstile.reset(widgetId);
+          }
+        },
+        "error-callback": (errorCode) => {
+          setVerificationError(
+            errorCode === "110200"
+              ? "Cloudflare does not authorize this hostname. Add localhost (and 127.0.0.1 if used) to this widget's Hostname Management, then reload."
+              : `The CAPTCHA challenge failed to load (Turnstile error ${errorCode || "unknown"}). Please try again.`,
+          );
+          setVerifying(false);
+        },
+        "expired-callback": () => {
+          setVerificationError("The CAPTCHA challenge expired. Complete it again.");
+          setVerifying(false);
+        },
+      });
+    }).catch((error) => {
+      if (active) setVerificationError(error.message);
+    });
+
+    return () => {
+      active = false;
+      if (widgetId && window.turnstile) window.turnstile.remove(widgetId);
+    };
+  }, [config, onVerified]);
+
+  return (
+    <div className="captcha-backdrop">
+      <section className="panel captcha-panel" role="dialog" aria-modal="true" aria-labelledby="captcha-title">
+        <div className="eyebrow">Security check</div>
+        <h2 id="captcha-title">Verify to continue</h2>
+        <p>Complete this check once per browser session before analyzing or downloading media.</p>
+        {message && <div className="captcha-notice" role="status">{message}</div>}
+        {!config && !configError && <p className="captcha-status">Loading verification settings…</p>}
+        {configError && <div className="captcha-error" role="alert">{configError}</div>}
+        {config && !config.configured && (
+          <div className="captcha-error" role="alert">
+            CAPTCHA is not configured. Copy <code>.env.example</code> to <code>.env</code>, add the Turnstile site and secret keys, then restart AnyDL.
+          </div>
+        )}
+        {config?.configured && (
+          <>
+            <div className="captcha-widget" ref={widgetRef} />
+            {verifying && <p className="captcha-status">Verifying…</p>}
+            {verificationError && <div className="captcha-error" role="alert">{verificationError}</div>}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
 
 function formatBytes(bytes) {
   if (!bytes) return "Unknown";
@@ -149,11 +252,43 @@ function App() {
   const [toast, setToast] = useState("");
   const [theme, setTheme] = useState(localStorage.getItem("anydl-theme") || "light");
   const [system, setSystem] = useState(null);
+  const [captchaConfig, setCaptchaConfig] = useState(null);
+  const [captchaConfigError, setCaptchaConfigError] = useState("");
+  const [verificationToken, setVerificationToken] = useState(() => sessionStorage.getItem(VERIFICATION_KEY) || "");
+  const [verificationMessage, setVerificationMessage] = useState("");
+
+  const handleVerified = useCallback((token) => {
+    sessionStorage.setItem(VERIFICATION_KEY, token);
+    setVerificationMessage("");
+    setVerificationToken(token);
+  }, []);
+
+  async function authorizedFetch(url, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (verificationToken) headers.set("X-AnyDL-Verification", verificationToken);
+    const response = await fetch(url, {...options, headers});
+    if (response.status === 401) {
+      sessionStorage.removeItem(VERIFICATION_KEY);
+      setVerificationToken("");
+      setVerificationMessage("Your verification session expired. Complete the check again.");
+    }
+    return response;
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("anydl-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    fetch(`${API}/api/captcha/config`)
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.detail || "Could not load CAPTCHA settings.");
+        setCaptchaConfig(data);
+      })
+      .catch((loadError) => setCaptchaConfigError(loadError.message));
+  }, []);
 
   useEffect(() => {
     const load = async () => {
@@ -172,18 +307,24 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const socket = new WebSocket("ws://127.0.0.1:8000/ws");
-    socket.onmessage = (event) => {
-      const payload = JSON.parse(event.data);
-      setJobs((current) => {
-        const index = current.findIndex((job) => job.job_id === payload.job_id);
-        if (index < 0) return [payload, ...current];
-        const next = [...current];
-        next[index] = {...next[index], ...payload};
-        return next;
-      });
+    let socket;
+    const connectTimeout = setTimeout(() => {
+      socket = new WebSocket("ws://127.0.0.1:8000/ws");
+      socket.onmessage = (event) => {
+        const payload = JSON.parse(event.data);
+        setJobs((current) => {
+          const index = current.findIndex((job) => job.job_id === payload.job_id);
+          if (index < 0) return [payload, ...current];
+          const next = [...current];
+          next[index] = {...next[index], ...payload};
+          return next;
+        });
+      };
+    }, 0);
+    return () => {
+      clearTimeout(connectTimeout);
+      if (socket) socket.close();
     };
-    return () => socket.close();
   }, []);
 
   useEffect(() => {
@@ -201,12 +342,16 @@ function App() {
     setError("");
     setMedia(null);
     try {
-      const response = await fetch(`${API}/api/analyze`, {
+      const response = await authorizedFetch(`${API}/api/analyze`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({url: url.trim()}),
       });
       const data = await response.json();
+      if (!response.ok) {
+        setError(data.detail || "Could not analyze this media URL.");
+        return;
+      }
       if (data.error) setError(data.error);
       else setMedia(data);
     } catch {
@@ -220,7 +365,7 @@ function App() {
     if (!media) return;
     setError("");
     try {
-      const response = await fetch(`${API}/api/download`, {
+      const response = await authorizedFetch(`${API}/api/download`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
@@ -237,6 +382,10 @@ function App() {
         }),
       });
       const data = await response.json();
+      if (!response.ok) {
+        setError(data.detail || "Could not start the download.");
+        return;
+      }
       setJobs((current) => [{...data, title: media.title, status: "queued", percentage: 0}, ...current]);
       setToast("Download started");
     } catch {
@@ -357,7 +506,7 @@ function App() {
                   <span className={`status ${item.status}`}>{item.status}</span>
                   <span>{item.created_at}</span>
                   <button className="icon-button" aria-label="Delete history item" onClick={async () => {
-                    await fetch(`${API}/api/downloads/${item.id}`, {method:"DELETE"});
+                    await authorizedFetch(`${API}/api/downloads/${item.id}`, {method:"DELETE"});
                     refreshHistory();
                   }}><Trash2 size={16} /></button>
                 </div>
@@ -386,6 +535,14 @@ function App() {
           </div>
         )}
       </main>
+      {!verificationToken && (
+        <CaptchaGate
+          config={captchaConfig}
+          configError={captchaConfigError}
+          message={verificationMessage}
+          onVerified={handleVerified}
+        />
+      )}
     </>
   );
 }

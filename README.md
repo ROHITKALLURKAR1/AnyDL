@@ -23,6 +23,16 @@ Available sources and options depend on yt-dlp, the media source, and its access
 
 For a one-click setup and launch, double-click `start-anydl.bat`. It checks for Python, Node.js, and FFmpeg, installs/checks the app dependencies, starts both servers, and opens the app in your browser. Keep the two server windows open while using AnyDL.
 
+## Run locally on macOS
+
+Install Python 3.11 or newer, Node.js 20 or newer, and FFmpeg (including `ffprobe`). In Terminal, go to the project folder and make the launcher executable:
+
+```bash
+chmod +x start-anydl.command
+```
+
+Then double-click `start-anydl.command` in Finder. It checks for the required tools, installs/checks the app dependencies, starts both servers, and opens the app in your browser. Keep the Terminal window open while using AnyDL; press **Control-C** there to stop the servers.
+
 To run the steps manually, open a terminal in the project folder and create the Python environment:
 
 ```powershell
@@ -88,7 +98,18 @@ FastAPI's interactive API documentation is available at [http://127.0.0.1:8000/d
 
 ## Configuration and local data
 
-The backend supports these optional environment variables:
+Copy `.env.example` to `.env` and add a Cloudflare Turnstile widget's site key and secret key. On macOS, use `cp .env.example .env`; in PowerShell, use `Copy-Item .env.example .env`. Configure the widget for the `localhost` and `127.0.0.1` hostnames. AnyDL verifies Turnstile tokens on the backend, then permits analysis and download actions for that browser tab's session. The session grant expires after eight hours and is cleared when the backend restarts. Keep `.env` private; it is excluded from Git.
+
+Create a widget in the [Cloudflare Turnstile dashboard](https://dash.cloudflare.com/?to=/:account/turnstile), then set:
+
+```text
+ANYDL_TURNSTILE_SITE_KEY=your-site-key
+ANYDL_TURNSTILE_SECRET_KEY=your-secret-key
+```
+
+The backend loads these values from `.env` at startup. Restart AnyDL after changing them. Without both keys configured, the app blocks analysis and downloads and displays setup guidance. Turnstile requires an internet connection to load and verify challenges.
+
+The backend also supports these optional environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -107,11 +128,14 @@ python app.py
 
 - `POST /api/analyze` — inspect a media URL.
 - `POST /api/download` — queue a download.
+- `GET /api/captcha/config` and `POST /api/captcha/verify` — configure and verify the Turnstile challenge.
 - `GET /api/download/{job_id}` — get a download's status.
 - `GET /api/downloads` — list download history.
 - `DELETE /api/downloads/{job_id}` — remove an item from history.
 - `GET /api/system/status` — check yt-dlp and FFmpeg status.
 - `WS /ws` — receive live download progress updates.
+
+Analysis, download creation, and history deletion require a session grant issued after successful CAPTCHA verification.
 
 ## Responsible use
 

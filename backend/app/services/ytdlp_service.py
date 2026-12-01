@@ -47,6 +47,10 @@ class YtdlpService:
 
     def _friendly_error(self, message: str) -> str:
         lower = message.lower()
+        if "sign in to confirm" in lower or "not a bot" in lower:
+            return "The source requires sign-in or bot verification. Try again later or use a publicly accessible URL."
+        if "429" in lower or "too many requests" in lower:
+            return "The source is rate-limiting requests. Try again later."
         if "unsupported url" in lower:
             return "This URL is from a platform or address that yt-dlp does not recognize."
         if "403" in lower or "forbidden" in lower:

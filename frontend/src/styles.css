@@ -104,6 +104,15 @@ select { height: 42px; width: 100%; border: 1px solid var(--border); border-radi
 .progress-track div { height: 100%; background: var(--accent); transition: width .25s ease; }
 .progress-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 6px; }
 .toast { position: fixed; right: 20px; bottom: 20px; z-index: 50; min-height: 42px; display: flex; align-items: center; gap: 8px; background: var(--text); color: var(--surface); border-radius: 6px; padding: 0 14px; font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.12); }
+.captcha-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(0,0,0,.46); }
+.captcha-panel { width: min(440px, 100%); padding: 24px; box-shadow: 0 18px 60px rgba(0,0,0,.2); }
+.captcha-panel h2 { font-size: 22px; margin-bottom: 8px; }
+.captcha-panel > p { color: var(--muted); font-size: 13px; line-height: 1.5; margin-bottom: 16px; }
+.captcha-widget { min-height: 66px; }
+.captcha-status { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+.captcha-notice, .captcha-error { padding: 10px 12px; border: 1px solid var(--border); background: var(--surface-2); border-radius: 6px; font-size: 12px; line-height: 1.5; margin: 12px 0; overflow-wrap: anywhere; }
+.captcha-error { border-color: var(--error-border); background: var(--error-bg); }
+.captcha-error code { font-size: 11px; }
 .page-heading { margin-bottom: 22px; }
 .history-tools { margin-bottom: 10px; }
 .history-search { width: 280px; height: 40px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); display: flex; align-items: center; gap: 8px; padding: 0 10px; color: var(--muted); }
