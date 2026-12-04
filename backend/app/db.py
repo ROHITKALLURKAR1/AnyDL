@@ -17,10 +17,18 @@ def init_db():
                 file_path TEXT,
                 size_bytes INTEGER,
                 error TEXT,
+                owner_id TEXT,
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                 completed_at TEXT
             )
         """)
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(downloads)").fetchall()
+        }
+        if "owner_id" not in columns:
+            connection.execute("ALTER TABLE downloads ADD COLUMN owner_id TEXT")
+        if "file_path" in columns:
+            connection.execute("UPDATE downloads SET file_path=NULL")
 
 
 @contextmanager

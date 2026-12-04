@@ -1,15 +1,18 @@
-import os
+import ipaddress
+import logging
 import re
-import shutil
-import subprocess
+import socket
 from datetime import datetime
 from pathlib import Path
+import time
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
 import yt_dlp
 
-from ..config import DOWNLOAD_DIR, TEMP_DIR
+from ..config import DOWNLOAD_TIMEOUT_SECONDS, MAX_DOWNLOAD_BYTES
+
+logger = logging.getLogger("anydl.ytdlp")
 
 
 class MediaError(RuntimeError):
@@ -20,8 +23,34 @@ class YtdlpService:
     def validate_url(self, value: str) -> str:
         value = value.strip()
         parsed = urlparse(value)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+        ):
             raise MediaError("Enter a complete HTTP or HTTPS media URL.")
+        hostname = parsed.hostname.rstrip(".").lower()
+        if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
+            raise MediaError("This media URL is not allowed.")
+        try:
+            literal_address = ipaddress.ip_address(hostname)
+        except ValueError:
+            literal_address = None
+        if literal_address is not None:
+            addresses = {literal_address}
+        else:
+            try:
+                addresses = {
+                    ipaddress.ip_address(result[4][0])
+                    for result in socket.getaddrinfo(
+                        hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+                    )
+                }
+            except (OSError, ValueError):
+                raise MediaError("The media host could not be resolved.")
+        if not addresses or any(not address.is_global for address in addresses):
+            raise MediaError("This media URL is not allowed.")
         return value
 
     def extract(self, url: str) -> dict:
@@ -32,6 +61,9 @@ class YtdlpService:
             "noplaylist": False,
             "extract_flat": False,
             "skip_download": True,
+            "socket_timeout": 15,
+            "allowed_protocols": ["http", "https"],
+            "enable_file_urls": False,
         }
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
@@ -40,8 +72,10 @@ class YtdlpService:
             message = str(error)
             if "Private video" in message or "login" in message.lower():
                 raise MediaError("This media is private or requires authentication.")
+            logger.warning("yt-dlp analysis failed (%s)", type(error).__name__)
             raise MediaError(self._friendly_error(message))
         except Exception as error:
+            logger.warning("yt-dlp analysis failed (%s)", type(error).__name__)
             raise MediaError(self._friendly_error(str(error)))
         return self._serialize_info(info)
 
@@ -61,7 +95,7 @@ class YtdlpService:
             return "The media source timed out. Try again."
         if len(message) > 300:
             return "The media source could not be analyzed."
-        return message
+        return "The media source could not be processed."
 
     def _serialize_info(self, info: dict) -> dict:
         entries = info.get("entries") or []
@@ -138,13 +172,13 @@ class YtdlpService:
     def download(
         self,
         url: str,
-        output_template: str,
         media_type: str,
         format_id: Optional[str],
         container: Optional[str],
         audio_format: Optional[str],
         quality: Optional[str],
         progress_hook: Callable[[dict], None],
+        output_dir: Path,
         subtitle_languages: list[str],
         embed_subtitles: bool,
         embed_thumbnail: bool,
@@ -152,6 +186,23 @@ class YtdlpService:
         embed_chapters: bool,
     ) -> dict:
         url = self.validate_url(url)
+        started_at = time.monotonic()
+
+        def guarded_progress_hook(event):
+            if time.monotonic() - started_at > DOWNLOAD_TIMEOUT_SECONDS:
+                raise MediaError("The download exceeded the time limit.")
+            if event.get("downloaded_bytes", 0) > MAX_DOWNLOAD_BYTES:
+                raise MediaError("The download exceeded the size limit.")
+            progress_hook(event)
+
+        if format_id and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", format_id):
+            raise MediaError("The selected media format is invalid.")
+        if quality and quality != "best" and (
+            not quality.isdecimal() or len(quality) > 4 or int(quality) < 1 or int(quality) > 4320
+        ):
+            raise MediaError("The selected video quality is invalid.")
+        if any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", language) for language in subtitle_languages):
+            raise MediaError("The selected subtitle language is invalid.")
         final_container = (container or "mp4").lower()
         if media_type == "audio":
             if not audio_format:
@@ -173,10 +224,23 @@ class YtdlpService:
         options = {
             "quiet": True,
             "no_warnings": True,
-            "paths": {"home": str(DOWNLOAD_DIR), "temp": str(TEMP_DIR)},
-            "outtmpl": str(DOWNLOAD_DIR / "%(title)s [%(id)s].%(ext)s"),
+            "paths": {"home": str(output_dir), "temp": str(output_dir)},
+            "outtmpl": str(output_dir / "%(title)s [%(id)s].%(ext)s"),
             "format": format_selector,
-            "progress_hooks": [progress_hook],
+            "progress_hooks": [guarded_progress_hook],
+            "socket_timeout": 15,
+            "max_filesize": MAX_DOWNLOAD_BYTES,
+            "allowed_protocols": ["http", "https"],
+            "enable_file_urls": False,
+            "match_filter": lambda info, incomplete: (
+                "This source isn't supported."
+                if info.get("extractor_key") == "Generic"
+                else (
+                    "This media exceeds the download size limit."
+                    if (info.get("filesize") or info.get("filesize_approx") or 0) > MAX_DOWNLOAD_BYTES
+                    else None
+                )
+            ),
             "merge_output_format": final_container if media_type == "video" else None,
             "writethumbnail": media_type == "audio" and embed_thumbnail,
             "embedthumbnail": media_type == "audio" and embed_thumbnail,
@@ -207,13 +271,14 @@ class YtdlpService:
                 options["embedsubtitles"] = True
 
         try:
+            file_path = None
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(url, download=True)
                 if info:
                     file_path = ydl.prepare_filename(info)
                     stem = Path(file_path).stem
                     candidates = [
-                        item for item in DOWNLOAD_DIR.iterdir()
+                        item for item in output_dir.iterdir()
                         if item.is_file()
                         and item.stem == stem
                         and not item.name.endswith(".part")
@@ -222,8 +287,16 @@ class YtdlpService:
                     if candidates:
                         candidates.sort(key=lambda item: item.stat().st_mtime, reverse=True)
                         file_path = str(candidates[0])
+            if not file_path or not Path(file_path).is_file():
+                raise MediaError("The source did not produce a downloadable file.")
+            if Path(file_path).stat().st_size > MAX_DOWNLOAD_BYTES:
+                raise MediaError("The download exceeded the size limit.")
             return {"file_path": file_path, "title": info.get("title") if info else "Untitled"}
+        except MediaError:
+            raise
         except yt_dlp.utils.DownloadError as error:
+            logger.warning("yt-dlp download failed (%s)", type(error).__name__)
             raise MediaError(self._friendly_error(str(error)))
         except Exception as error:
+            logger.warning("yt-dlp download failed (%s)", type(error).__name__)
             raise MediaError(self._friendly_error(str(error)))

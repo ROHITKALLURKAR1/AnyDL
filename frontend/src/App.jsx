@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, Check, ChevronDown, Clock3, Download, Folder,
+  AlertTriangle, Check, ChevronDown, Clock3, Download,
   History, Link2, LoaderCircle, Search, Settings, Trash2, X,
 } from "lucide-react";
 
-const API = "http://127.0.0.1:8000";
+const API = import.meta.env.VITE_API_BASE_URL || "";
 const VERIFICATION_KEY = "anydl-verification-session";
+const CLIENT_KEY = "anydl-client-id";
 let turnstileScriptPromise;
+
+function getClientId() {
+  let clientId = localStorage.getItem(CLIENT_KEY);
+  if (!clientId) {
+    clientId = crypto.randomUUID();
+    localStorage.setItem(CLIENT_KEY, clientId);
+  }
+  return clientId;
+}
 
 function loadTurnstileScript() {
   if (window.turnstile) return Promise.resolve();
@@ -34,6 +44,27 @@ function CaptchaGate({config, configError, message, onVerified}) {
 
   useEffect(() => {
     if (!config?.configured || !config.site_key) return undefined;
+    if (config.test_mode) {
+      let active = true;
+      setVerifying(true);
+      fetch(`${API}/api/captcha/verify`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({token: "local-test", client_id: getClientId()}),
+      })
+        .then(async (response) => {
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.detail || "Local CAPTCHA test failed.");
+          if (active) onVerified(data.session_token);
+        })
+        .catch((error) => {
+          if (active) setVerificationError(error.message || "Local CAPTCHA test failed.");
+        })
+        .finally(() => {
+          if (active) setVerifying(false);
+        });
+      return () => { active = false; };
+    }
     let active = true;
     let widgetId;
 
@@ -49,7 +80,7 @@ function CaptchaGate({config, configError, message, onVerified}) {
             const response = await fetch(`${API}/api/captcha/verify`, {
               method: "POST",
               headers: {"Content-Type": "application/json"},
-              body: JSON.stringify({token}),
+              body: JSON.stringify({token, client_id: getClientId()}),
             });
             const data = await response.json();
             if (!response.ok) throw new Error(data.detail || "CAPTCHA verification failed.");
@@ -99,6 +130,7 @@ function CaptchaGate({config, configError, message, onVerified}) {
         )}
         {config?.configured && (
           <>
+            {config.test_mode && <div className="captcha-notice" role="status">Local test mode: CAPTCHA verification is disabled for loopback development only.</div>}
             <div className="captcha-widget" ref={widgetRef} />
             {verifying && <p className="captcha-status">Verifying…</p>}
             {verificationError && <div className="captcha-error" role="alert">{verificationError}</div>}
@@ -265,7 +297,10 @@ function App() {
 
   async function authorizedFetch(url, options = {}) {
     const headers = new Headers(options.headers || {});
-    if (verificationToken) headers.set("X-AnyDL-Verification", verificationToken);
+    if (verificationToken) {
+      headers.set("X-AnyDL-Verification", verificationToken);
+      headers.set("X-AnyDL-Client", getClientId());
+    }
     const response = await fetch(url, {...options, headers});
     if (response.status === 401) {
       sessionStorage.removeItem(VERIFICATION_KEY);
@@ -294,38 +329,47 @@ function App() {
     const load = async () => {
       try {
         const [historyResponse, systemResponse] = await Promise.all([
-          fetch(`${API}/api/downloads`),
+          verificationToken ? authorizedFetch(`${API}/api/downloads`) : Promise.resolve(null),
           fetch(`${API}/api/system/status`),
         ]);
-        setHistory(await historyResponse.json());
+        if (historyResponse?.ok) {
+          const items = await historyResponse.json();
+          setHistory(items);
+          setJobs(items
+            .filter((item) => !["completed", "failed", "cancelled"].includes(item.status) || item.file_available)
+            .map((item) => ({
+              ...item,
+              job_id: item.id,
+              percentage: item.status === "completed" ? 100 : 0,
+            })));
+        }
         setSystem(await systemResponse.json());
       } catch {
-        setError("The backend is not reachable. Start the FastAPI server on port 8000.");
+        setError("The AnyDL service could not be reached. Check your connection and try again.");
       }
     };
     load();
-  }, []);
+  }, [verificationToken]);
 
   useEffect(() => {
-    let socket;
-    const connectTimeout = setTimeout(() => {
-      socket = new WebSocket("ws://127.0.0.1:8000/ws");
-      socket.onmessage = (event) => {
-        const payload = JSON.parse(event.data);
-        setJobs((current) => {
-          const index = current.findIndex((job) => job.job_id === payload.job_id);
-          if (index < 0) return [payload, ...current];
-          const next = [...current];
-          next[index] = {...next[index], ...payload};
-          return next;
-        });
-      };
-    }, 0);
+    if (!verificationToken || jobs.length === 0) return undefined;
+    const timer = setInterval(async () => {
+      const activeJobs = jobs.filter((job) => !["completed", "failed", "cancelled"].includes(job.status));
+      await Promise.all(activeJobs.map(async (job) => {
+        try {
+          const response = await authorizedFetch(`${API}/api/download/${job.job_id}`);
+          if (!response.ok) return;
+          const update = await response.json();
+          setJobs((current) => current.map((item) => item.job_id === update.job_id ? {...item, ...update} : item));
+        } catch {
+          setError("Connection interrupted while checking download progress.");
+        }
+      }));
+    }, 1000);
     return () => {
-      clearTimeout(connectTimeout);
-      if (socket) socket.close();
+      clearInterval(timer);
     };
-  }, []);
+  }, [jobs, verificationToken]);
 
   useEffect(() => {
     if (!toast) return;
@@ -386,7 +430,7 @@ function App() {
         setError(data.detail || "Could not start the download.");
         return;
       }
-      setJobs((current) => [{...data, title: media.title, status: "queued", percentage: 0}, ...current]);
+      setJobs((current) => [{...data, title: media.title, status: "queued", percentage: 0, file_available: false}, ...current]);
       setToast("Download started");
     } catch {
       setError("Could not start the download.");
@@ -394,19 +438,51 @@ function App() {
   }
 
   async function refreshHistory() {
-    const response = await fetch(`${API}/api/downloads`);
-    setHistory(await response.json());
+    const response = await authorizedFetch(`${API}/api/downloads`);
+    if (response.ok) setHistory(await response.json());
+  }
+
+  async function cancelDownload(jobId) {
+    try {
+      const response = await authorizedFetch(`${API}/api/download/${jobId}/cancel`, {method: "POST"});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not cancel this download.");
+      setJobs((current) => current.map((job) => job.job_id === jobId ? {...job, status: "cancelling"} : job));
+    } catch (cancelError) {
+      setError(cancelError.message || "Could not cancel this download.");
+    }
+  }
+
+  async function saveDownload(job) {
+    try {
+      const response = await authorizedFetch(`${API}/api/download/${job.job_id}/ticket`, {method: "POST"});
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || "Could not prepare this download.");
+      setJobs((current) => current.map((item) => item.job_id === job.job_id ? {...item, file_available: false} : item));
+      window.location.assign(`${API}/api/download/file?ticket=${encodeURIComponent(data.ticket)}`);
+    } catch (downloadError) {
+      setError(downloadError.message || "Could not prepare this download.");
+    }
   }
 
   useEffect(() => {
-    if (page === "history") refreshHistory();
-  }, [page, jobs]);
+    if (page === "history" && verificationToken) refreshHistory();
+  }, [page, verificationToken]);
 
   return (
     <>
       <Header page={page} setPage={setPage} />
       {toast && <div className="toast" role="status"><Check size={15} /> {toast}</div>}
       <main>
+        {error && page !== "home" && (
+          <div className="workspace">
+            <section className="error-panel" role="alert">
+              <AlertTriangle size={18} />
+              <div><strong>Unable to continue</strong><p>{error}</p></div>
+              <button className="icon-button" onClick={() => setError("")} aria-label="Dismiss error"><X size={16} /></button>
+            </section>
+          </div>
+        )}
         {page === "home" && (
           <div className="workspace">
             <div className="workspace-title">
@@ -430,6 +506,7 @@ function App() {
                 </button>
               </div>
               <div className="supported">Video · Audio · Playlists · Subtitles</div>
+              <p className="legal-notice">Only download media you are authorized to save and use. Respect copyright laws and the source platform's terms.</p>
             </section>
 
             {error && (
@@ -485,6 +562,8 @@ function App() {
                         <span>{job.speed ? `${formatBytes(job.speed)}/s` : ""}{job.eta != null ? ` · ETA ${job.eta}s` : ""}</span>
                       </div>
                     )}
+                    {job.status === "completed" && job.file_available && <button className="secondary save-button" onClick={() => saveDownload(job)}><Download size={15} /> Save to device</button>}
+                    {!["completed", "failed", "cancelled", "cancelling"].includes(job.status) && <button className="secondary cancel-button" onClick={() => cancelDownload(job.job_id)}>Cancel</button>}
                   </div>
                 ))}
               </section>
@@ -495,7 +574,18 @@ function App() {
         {page === "history" && (
           <div className="workspace">
             <div className="page-heading"><div><div className="eyebrow">Library</div><h1>Download history</h1></div></div>
-            <div className="history-tools"><div className="history-search"><Search size={16} /><input placeholder="Search downloads" /></div></div>
+            <div className="history-tools">
+              <div className="history-search"><Search size={16} /><input placeholder="Search downloads" /></div>
+              <button className="secondary clear-history" disabled={!history.length} onClick={async () => {
+                const response = await authorizedFetch(`${API}/api/downloads`, {method: "DELETE"});
+                const data = await response.json();
+                if (!response.ok) setError(data.detail || "Could not clear download history.");
+                else {
+                  setHistory([]);
+                  setJobs([]);
+                }
+              }}><Trash2 size={15} /> Clear history</button>
+            </div>
             <section className="history-table">
               <div className="history-header"><span>Title</span><span>Format</span><span>Status</span><span>Date</span><span></span></div>
               {history.length === 0 && <div className="empty-state">No downloads yet.</div>}
@@ -530,7 +620,7 @@ function App() {
               <div className="setting-row"><span><strong>FFmpeg</strong><small>{system?.ffmpeg?.version || "Checking..."}</small></span>
                 <span className={system?.ffmpeg?.installed ? "ok" : "warn"}>{system?.ffmpeg?.installed ? <><Check size={15} /> Installed</> : <><AlertTriangle size={15} /> Not detected</>}</span>
               </div>
-              <div className="setting-row"><span><strong>Download directory</strong><small>{system?.download_directory || "Loading..."}</small></span><button className="secondary"><Folder size={15} /> Change</button></div>
+              <div className="setting-row"><span><strong>File delivery</strong><small>Downloads stream to your device; temporary server files are cleaned up.</small></span></div>
             </section>
           </div>
         )}

@@ -9,12 +9,12 @@ from urllib.request import Request, urlopen
 
 from fastapi import Header, HTTPException
 
-from .config import TURNSTILE_SECRET_KEY
+from .config import ALLOWED_HOSTNAMES, TURNSTILE_SECRET_KEY, TURNSTILE_TEST_MODE
 
 TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 SESSION_GRANT_TTL_SECONDS = 8 * 60 * 60
-ALLOWED_HOSTNAMES = {"localhost", "127.0.0.1"}
-_session_grants: dict[str, float] = {}
+TURNSTILE_TEST_SECRET_KEY = "1x0000000000000000000000000000000AA"
+_session_grants: dict[str, tuple[str, float]] = {}
 _session_grants_lock = threading.Lock()
 
 
@@ -24,7 +24,14 @@ def verify_turnstile(token: str, origin: Optional[str]) -> None:
 
     origin_hostname = urlparse(origin or "").hostname
     if origin_hostname not in ALLOWED_HOSTNAMES:
-        raise HTTPException(status_code=403, detail="CAPTCHA verification is only available from this local app.")
+        raise HTTPException(status_code=403, detail="CAPTCHA verification is not available from this origin.")
+
+    if TURNSTILE_TEST_MODE:
+        if origin_hostname not in {"localhost", "127.0.0.1"}:
+            raise HTTPException(status_code=403, detail="CAPTCHA test mode is only available locally.")
+        if TURNSTILE_SECRET_KEY != TURNSTILE_TEST_SECRET_KEY:
+            raise HTTPException(status_code=503, detail="Use Cloudflare's official test key in local test mode.")
+        return
 
     payload = urlencode({"secret": TURNSTILE_SECRET_KEY, "response": token}).encode()
     request = Request(
@@ -48,22 +55,30 @@ def verify_turnstile(token: str, origin: Optional[str]) -> None:
         raise HTTPException(status_code=400, detail="CAPTCHA verification did not match this app.")
 
 
-def issue_session_grant() -> str:
+def issue_session_grant(client_id: str) -> str:
     now = time.time()
     grant = secrets.token_urlsafe(32)
     with _session_grants_lock:
-        expired = [token for token, expires_at in _session_grants.items() if expires_at <= now]
+        expired = [token for token, (_, expires_at) in _session_grants.items() if expires_at <= now]
         for token in expired:
             del _session_grants[token]
-        _session_grants[grant] = now + SESSION_GRANT_TTL_SECONDS
+        _session_grants[grant] = (client_id, now + SESSION_GRANT_TTL_SECONDS)
     return grant
 
 
 def require_session_grant(
     token: Optional[str] = Header(default=None, alias="X-AnyDL-Verification"),
-) -> None:
+    client_id: Optional[str] = Header(default=None, alias="X-AnyDL-Client"),
+) -> str:
     with _session_grants_lock:
-        expires_at = _session_grants.get(token or "")
-        if expires_at is None or expires_at <= time.time():
-            _session_grants.pop(token or "", None)
+        grant = _session_grants.get(token or "")
+        if (
+            grant is None
+            or grant[1] <= time.time()
+            or not client_id
+            or not secrets.compare_digest(grant[0], client_id)
+        ):
+            if grant is not None and grant[1] <= time.time():
+                _session_grants.pop(token or "", None)
             raise HTTPException(status_code=401, detail="Complete CAPTCHA verification to continue.")
+    return client_id

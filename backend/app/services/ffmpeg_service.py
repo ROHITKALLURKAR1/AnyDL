@@ -17,7 +17,7 @@ class FfmpegService:
                 version = result.stdout.splitlines()[0] if result.stdout else "Installed"
             except Exception:
                 version = "Detected"
-        return {"installed": bool(path), "path": path, "ffprobe": bool(ffprobe), "version": version}
+        return {"installed": bool(path), "ffprobe": bool(ffprobe), "version": version}
 
     def run(self, args: list[str]) -> Optional[str]:
         ffmpeg = shutil.which("ffmpeg")
